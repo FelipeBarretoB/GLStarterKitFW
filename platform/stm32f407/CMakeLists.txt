@@ -21,5 +21,6 @@ target_link_libraries(stm32f407_platform PUBLIC
     freertos_kernel
     freertos_plus_tcp_network_if_common
     stm32f4_hal
+    lsm9ds1_pid
     printf
 )
