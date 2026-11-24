@@ -10,6 +10,7 @@ extern "C" {
 #include "stm32f407/dht11.hpp"
 #include "stm32f407/keyboard.hpp"
 #include "stm32f407/wh1602.hpp"
+#include "stm32f407/lsm9ds1.hpp"
 
 #include "ethernet.hpp"
 #include "humidity_publisher.hpp"
@@ -91,7 +92,12 @@ int main()
 
     climate_sensor.start();
 
-     printf("Starting FreeRTOS scheduller\n");
+    //test the accelerometer is running
+    if (!stm32f407::initialize_lsm9ds1()) {
+        printf("Fallo al detectar el LSM9DS1\n");
+    }
+
+    printf("Starting FreeRTOS scheduller\n");
 
     vTaskStartScheduler();
     stm32f407::halt();
