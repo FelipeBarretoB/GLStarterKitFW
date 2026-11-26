@@ -1,7 +1,10 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <cstddef>
+
+#include "stm32f407/keyboard.hpp"
 
 namespace stm32f407 {
 
@@ -25,7 +28,7 @@ protected:
 
 // Reads the LSM9DS1 accelerometer on I2C1 (PB6/PB9) from its own FreeRTOS task,
 // estimates planar XY displacement (with ZUPT) and tilt angles, and notifies listeners.
-class Lsm9ds1 {
+class Lsm9ds1 final : public IButtonListener {
 public:
     Lsm9ds1() = default;
 
@@ -33,6 +36,8 @@ public:
     Lsm9ds1& operator=(const Lsm9ds1&) = delete;
     Lsm9ds1(Lsm9ds1&&) = delete;
     Lsm9ds1& operator=(Lsm9ds1&&) = delete;
+
+    void on_button_event(const ButtonEvent& event) override;
 
     bool add_listener(IImuListener& listener);
     bool start();
@@ -47,6 +52,7 @@ private:
     void calibrate_bias();
     bool read_sample(ImuSample& sample);
 
+    std::atomic<bool> reset_requested_{false};
     std::array<IImuListener*, max_listeners> listeners_{};
     std::size_t listener_count_ = 0U;
     bool started_ = false;
