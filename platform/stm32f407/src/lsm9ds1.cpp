@@ -1,19 +1,28 @@
 #include "stm32f407/lsm9ds1.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <printf/printf.h>
 
 extern "C" {
+#include "FreeRTOS.h"
 #include "lsm9ds1_reg.h"
+#include "task.h"
 }
 
 #include "stm32f4xx_hal.h"
 
 namespace {
 
-// 7-bit I2C address = 0x6B (SDO_A/G pulled high).
-// STM32 HAL expects the address shifted left by 1 bit (0x6B << 1).
 constexpr std::uint16_t lsm9ds1_ag_addr = (0x6BU << 1U);
+constexpr configSTACK_DEPTH_TYPE imu_stack_depth = 512U;
+constexpr UBaseType_t imu_task_priority = tskIDLE_PRIORITY + 1U;
+constexpr TickType_t sample_period = pdMS_TO_TICKS(50U); // 20 Hz
+constexpr float dt_sec = 0.05F;
+constexpr float rad_to_deg = 57.2957795F;
+constexpr float mg_to_cm_s2 = 0.980665F;
+constexpr float accel_deadzone_mg = 30.0F;
+constexpr std::size_t zupt_still_samples = 3U; // 150 ms of stillness resets velocity to 0
 
 I2C_HandleTypeDef hi2c1{};
 stmdev_ctx_t dev_ctx{};
@@ -43,7 +52,6 @@ bool initialize_i2c1()
     __HAL_RCC_GPIOB_CLK_ENABLE();
     __HAL_RCC_I2C1_CLK_ENABLE();
 
-    // Configure PB6 (I2C1_SCL) and PB9 (I2C1_SDA) in Open-Drain mode with Pull-Up
     GPIO_InitTypeDef gpio{};
     gpio.Pin = GPIO_PIN_6 | GPIO_PIN_9;
     gpio.Mode = GPIO_MODE_AF_OD;
@@ -53,7 +61,7 @@ bool initialize_i2c1()
     HAL_GPIO_Init(GPIOB, &gpio);
 
     hi2c1.Instance = I2C1;
-    hi2c1.Init.ClockSpeed = 100000U; // 100 kHz
+    hi2c1.Init.ClockSpeed = 100000U;
     hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
     hi2c1.Init.OwnAddress1 = 0U;
     hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
@@ -69,67 +77,162 @@ bool initialize_i2c1()
 
 namespace stm32f407 {
 
-bool initialize_lsm9ds1()
+bool Lsm9ds1::add_listener(IImuListener& listener)
+{
+    if (started_ || listener_count_ >= max_listeners) {
+        return false;
+    }
+    listeners_[listener_count_++] = &listener;
+    return true;
+}
+
+bool Lsm9ds1::start()
+{
+    if (started_) {
+        return false;
+    }
+
+    if (!initialize_hardware()) {
+        return false;
+    }
+
+    if (xTaskCreate(task_entry,
+                    "lsm9ds1",
+                    imu_stack_depth,
+                    this,
+                    imu_task_priority,
+                    nullptr) != pdPASS) {
+        return false;
+    }
+
+    started_ = true;
+    return true;
+}
+
+bool Lsm9ds1::initialize_hardware()
 {
     if (!initialize_i2c1()) {
         printf("Error: failed to initialize I2C1\n");
         return false;
     }
 
-    // Bind ST driver callbacks to our platform I2C functions
     dev_ctx.write_reg = platform_write;
     dev_ctx.read_reg = platform_read;
     dev_ctx.mdelay = [](uint32_t ms) { HAL_Delay(ms); };
     dev_ctx.handle = &hi2c1;
 
     lsm9ds1_id_t id{};
-    if (lsm9ds1_dev_id_get(nullptr, &dev_ctx, &id) != 0 || id.imu != LSM9DS1_IMU_ID) {
+    (void)lsm9ds1_dev_id_get(nullptr, &dev_ctx, &id);
+    if (id.imu != LSM9DS1_IMU_ID) {
         printf("Error: LSM9DS1 not detected on I2C1\n");
-        return false;
+    return false;
     }
 
-    // Enable Block Data Update (prevents reading mixed MSB/LSB from different samples)
     lsm9ds1_block_data_update_set(nullptr, &dev_ctx, PROPERTY_ENABLE);
-
-    // Set full scale: ±2g for accelerometer and ±245 dps for gyroscope
     lsm9ds1_xl_full_scale_set(&dev_ctx, LSM9DS1_2g);
-    lsm9ds1_gy_full_scale_set(&dev_ctx, LSM9DS1_245dps);
-
-    // Wake up both sensors at 119 Hz output data rate
     lsm9ds1_imu_data_rate_set(&dev_ctx, LSM9DS1_IMU_119Hz);
 
     return true;
 }
 
-bool read_lsm9ds1(ImuSample& sample)
+void Lsm9ds1::calibrate_bias()
 {
-    lsm9ds1_status_t status{};
-    if (lsm9ds1_dev_status_get(nullptr, &dev_ctx, &status) != 0) {
-        return false;
+    vTaskDelay(pdMS_TO_TICKS(200U));
+    float sum_x = 0.0F;
+    float sum_y = 0.0F;
+    std::uint32_t count = 0U;
+    while (count < 40U) {
+        uint8_t xl_ready = 0U;
+        if (lsm9ds1_xl_flag_data_ready_get(&dev_ctx, &xl_ready) == 0 && xl_ready != 0U) {
+            int16_t raw[3]{};
+            if (lsm9ds1_acceleration_raw_get(&dev_ctx, raw) == 0) {
+                sum_x += lsm9ds1_from_fs2g_to_mg(raw[0]);
+                sum_y += lsm9ds1_from_fs2g_to_mg(raw[1]);
+                ++count;
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(5U));
     }
+    bias_x_mg_ = sum_x / static_cast<float>(count);
+    bias_y_mg_ = sum_y / static_cast<float>(count);
+}
 
-    // Return immediately if no new accelerometer sample is available yet
-    if (status.status_imu.xlda == 0U) {
+bool Lsm9ds1::read_sample(ImuSample& sample)
+{
+    uint8_t xl_ready = 0U;
+    if (lsm9ds1_xl_flag_data_ready_get(&dev_ctx, &xl_ready) != 0 || xl_ready == 0U) {
         return false;
     }
 
     int16_t raw_xl[3]{};
-    int16_t raw_gy[3]{};
-
-    if (lsm9ds1_acceleration_raw_get(&dev_ctx, raw_xl) != 0 ||
-        lsm9ds1_angular_rate_raw_get(&dev_ctx, raw_gy) != 0) {
+    if (lsm9ds1_acceleration_raw_get(&dev_ctx, raw_xl) != 0) {
         return false;
     }
 
-    sample.ax_mg = lsm9ds1_from_fs2g_to_mg(raw_xl[0]);
-    sample.ay_mg = lsm9ds1_from_fs2g_to_mg(raw_xl[1]);
-    sample.az_mg = lsm9ds1_from_fs2g_to_mg(raw_xl[2]);
+    const float raw_ax = lsm9ds1_from_fs2g_to_mg(raw_xl[0]);
+    const float raw_ay = lsm9ds1_from_fs2g_to_mg(raw_xl[1]);
+    const float raw_az = lsm9ds1_from_fs2g_to_mg(raw_xl[2]);
 
-    sample.gx_mdps = lsm9ds1_from_fs245dps_to_mdps(raw_gy[0]);
-    sample.gy_mdps = lsm9ds1_from_fs245dps_to_mdps(raw_gy[1]);
-    sample.gz_mdps = lsm9ds1_from_fs245dps_to_mdps(raw_gy[2]);
+    // Subtract resting bias for planar XY motion
+    float lin_ax = raw_ax - bias_x_mg_;
+    float lin_ay = raw_ay - bias_y_mg_;
+
+    // Apply deadzone to reject table micro-vibrations
+    if (std::fabs(lin_ax) < accel_deadzone_mg) {
+        lin_ax = 0.0F;
+    }
+    if (std::fabs(lin_ay) < accel_deadzone_mg) {
+        lin_ay = 0.0F;
+    }
+
+    // Zero-Velocity Update (ZUPT): snap velocity to 0 when the board stops moving
+    if (lin_ax == 0.0F && lin_ay == 0.0F) {
+        ++still_count_;
+        if (still_count_ >= zupt_still_samples) {
+            vel_x_ = 0.0F;
+            vel_y_ = 0.0F;
+        }
+    } else {
+        still_count_ = 0U;
+        vel_x_ += (lin_ax * mg_to_cm_s2) * dt_sec;
+        vel_y_ += (lin_ay * mg_to_cm_s2) * dt_sec;
+        pos_x_ += vel_x_ * dt_sec;
+        pos_y_ += vel_y_ * dt_sec;
+    }
+
+    sample.ax_mg = lin_ax;
+    sample.ay_mg = lin_ay;
+    sample.az_mg = raw_az;
+    sample.pos_x = pos_x_;
+    sample.pos_y = pos_y_;
+
+    // Tilt angles from full gravity vector
+    sample.roll_deg = std::atan2(raw_ay, raw_az) * rad_to_deg;
+    const float yz_norm = std::sqrt((raw_ay * raw_ay) + (raw_az * raw_az));
+    sample.pitch_deg = std::atan2(-raw_ax, yz_norm) * rad_to_deg;
 
     return true;
+}
+
+void Lsm9ds1::task_entry(void* context)
+{
+    static_cast<Lsm9ds1*>(context)->run();
+}
+
+void Lsm9ds1::run()
+{
+    // Wait briefly and measure resting offset before tracking XY displacement
+    calibrate_bias();
+
+    ImuSample sample{};
+    for (;;) {
+        if (read_sample(sample)) {
+            for (std::size_t i = 0U; i < listener_count_; ++i) {
+                listeners_[i]->on_imu_updated(sample);
+            }
+        }
+        vTaskDelay(sample_period);
+    }
 }
 
 } // namespace stm32f407

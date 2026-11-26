@@ -30,6 +30,7 @@ add_executable(${PROJECT_NAME}
     src/mqtt_transport.cpp
     src/tcp_echo_server.cpp
     src/temperature_publisher.cpp
+    src/imu_publisher.cpp
     src/ui.cpp
 )
 

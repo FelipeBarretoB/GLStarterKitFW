@@ -1,20 +1,63 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
+
 namespace stm32f407 {
 
 struct ImuSample {
-    float ax_mg{0.0F};   // X-axis acceleration in milligravities (1000 mg = 1g)
-    float ay_mg{0.0F};   // Y-axis acceleration in milligravities
-    float az_mg{0.0F};   // Z-axis acceleration in milligravities
-    float gx_mdps{0.0F}; // X-axis angular rate in millidegrees per second
-    float gy_mdps{0.0F}; // Y-axis angular rate in millidegrees per second
-    float gz_mdps{0.0F}; // Z-axis angular rate in millidegrees per second
+    float ax_mg{0.0F};     // Linear X acceleration (bias-corrected) in mg
+    float ay_mg{0.0F};     // Linear Y acceleration (bias-corrected) in mg
+    float az_mg{0.0F};     // Z acceleration in mg
+    float pos_x{0.0F};     // Relative X displacement in XY plane
+    float pos_y{0.0F};     // Relative Y displacement in XY plane
+    float roll_deg{0.0F};  // Left/right tilt angle in degrees
+    float pitch_deg{0.0F}; // Forward/backward tilt angle in degrees
 };
 
-// Initializes I2C1, verifies WHO_AM_I = 0x68, and configures accelerometer (±2g) and gyroscope (±245dps) at 119 Hz.
-bool initialize_lsm9ds1();
+class IImuListener {
+public:
+    virtual void on_imu_updated(const ImuSample& sample) = 0;
 
-// Reads a new sample of acceleration and angular rate. Returns true if new data is ready.
-bool read_lsm9ds1(ImuSample& sample);
+protected:
+    ~IImuListener() = default;
+};
+
+// Reads the LSM9DS1 accelerometer on I2C1 (PB6/PB9) from its own FreeRTOS task,
+// estimates planar XY displacement (with ZUPT) and tilt angles, and notifies listeners.
+class Lsm9ds1 {
+public:
+    Lsm9ds1() = default;
+
+    Lsm9ds1(const Lsm9ds1&) = delete;
+    Lsm9ds1& operator=(const Lsm9ds1&) = delete;
+    Lsm9ds1(Lsm9ds1&&) = delete;
+    Lsm9ds1& operator=(Lsm9ds1&&) = delete;
+
+    bool add_listener(IImuListener& listener);
+    bool start();
+
+private:
+    static constexpr std::size_t max_listeners = 2U;
+
+    static void task_entry(void* context);
+    void run();
+
+    bool initialize_hardware();
+    void calibrate_bias();
+    bool read_sample(ImuSample& sample);
+
+    std::array<IImuListener*, max_listeners> listeners_{};
+    std::size_t listener_count_ = 0U;
+    bool started_ = false;
+
+    float bias_x_mg_ = 0.0F;
+    float bias_y_mg_ = 0.0F;
+    float vel_x_ = 0.0F;
+    float vel_y_ = 0.0F;
+    float pos_x_ = 0.0F;
+    float pos_y_ = 0.0F;
+    std::size_t still_count_ = 0U;
+};
 
 } // namespace stm32f407
