@@ -3,6 +3,22 @@
 Minimal CMake/FreeRTOS firmware for the STM32F407 Discovery board
 (STM32F407VGT6).
 
+
+## Challenge Submition
+
+Hello, this is what I implemented for the challenge:
+
+The MEMS sensor (**LSM9DS1**) was configured to measure acceleration and estimate the relative 2D position of the board. The gyroscope was also used to calculate the board's **roll** and **pitch** angles. It also shows the heading using the magnetometer. All of these values are published over **MQTT**, following the same pattern as the temperature and humidity telemetry. 
+
+Button **SW3** can be pressed to reset the board's `x` and `y` coordinates back to zero. The published JSON payload follows this format:
+
+```json
+{"x": 0.00, "y": 0.00, "ax": 0.0, "ay": 0.0, "roll": 0.0, "pitch": 0.0, "heading": 0.0}
+```
+
+You can use [this](https://github.com/FelipeBarretoB/imu_plotter) project to visualize the telemetry data in real time.
+
+
 ## Prerequisites
 
 - CMake 3.24 or newer

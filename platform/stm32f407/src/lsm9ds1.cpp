@@ -17,19 +17,22 @@ namespace
 {
 
     constexpr std::uint16_t lsm9ds1_ag_addr = (0x6BU << 1U);
+    constexpr std::uint16_t lsm9ds1_mag_addr = (0x1EU << 1U);
     constexpr configSTACK_DEPTH_TYPE imu_stack_depth = 512U;
     constexpr UBaseType_t imu_task_priority = tskIDLE_PRIORITY + 1U;
     constexpr TickType_t sample_period = pdMS_TO_TICKS(50U); // 20 Hz
     constexpr float dt_sec = 0.05F;
     constexpr float rad_to_deg = 57.2957795F;
+    constexpr float deg_to_rad = 0.0174532925F;
     constexpr float mg_to_cm_s2 = 0.980665F;
     constexpr float accel_deadzone_mg = 30.0F;
-    constexpr std::size_t zupt_still_samples = 3U; // 150 ms of stillness resets velocity to 0
+    constexpr std::size_t zupt_still_samples = 3U;
 
     I2C_HandleTypeDef hi2c1{};
     stmdev_ctx_t dev_ctx{};
+    stmdev_ctx_t mag_ctx{};
 
-    int32_t platform_write(void *handle, uint8_t reg, const uint8_t *bufp, uint16_t len)
+    int32_t platform_write_ag(void *handle, uint8_t reg, const uint8_t *bufp, uint16_t len)
     {
         auto *i2c = static_cast<I2C_HandleTypeDef *>(handle);
         if (HAL_I2C_Mem_Write(i2c, lsm9ds1_ag_addr, reg, I2C_MEMADD_SIZE_8BIT,
@@ -40,10 +43,32 @@ namespace
         return 0;
     }
 
-    int32_t platform_read(void *handle, uint8_t reg, uint8_t *bufp, uint16_t len)
+    int32_t platform_read_ag(void *handle, uint8_t reg, uint8_t *bufp, uint16_t len)
     {
         auto *i2c = static_cast<I2C_HandleTypeDef *>(handle);
         if (HAL_I2C_Mem_Read(i2c, lsm9ds1_ag_addr, reg, I2C_MEMADD_SIZE_8BIT,
+                             bufp, len, 100U) != HAL_OK)
+        {
+            return -1;
+        }
+        return 0;
+    }
+
+    int32_t platform_write_mag(void *handle, uint8_t reg, const uint8_t *bufp, uint16_t len)
+    {
+        auto *i2c = static_cast<I2C_HandleTypeDef *>(handle);
+        if (HAL_I2C_Mem_Write(i2c, lsm9ds1_mag_addr, reg, I2C_MEMADD_SIZE_8BIT,
+                              const_cast<uint8_t *>(bufp), len, 100U) != HAL_OK)
+        {
+            return -1;
+        }
+        return 0;
+    }
+
+    int32_t platform_read_mag(void *handle, uint8_t reg, uint8_t *bufp, uint16_t len)
+    {
+        auto *i2c = static_cast<I2C_HandleTypeDef *>(handle);
+        if (HAL_I2C_Mem_Read(i2c, lsm9ds1_mag_addr, reg, I2C_MEMADD_SIZE_8BIT,
                              bufp, len, 100U) != HAL_OK)
         {
             return -1;
@@ -94,7 +119,7 @@ namespace stm32f407
 
     void Lsm9ds1::on_button_event(const ButtonEvent &event)
     {
-        if (event.button == Button::SW1 && event.type == ButtonEventType::PRESSED)
+        if (event.button == Button::SW3 && event.type == ButtonEventType::PRESSED)
         {
             reset_requested_.store(true);
         }
@@ -134,23 +159,39 @@ namespace stm32f407
             return false;
         }
 
-        dev_ctx.write_reg = platform_write;
-        dev_ctx.read_reg = platform_read;
-        dev_ctx.mdelay = [](uint32_t ms)
-        { HAL_Delay(ms); };
+        dev_ctx.write_reg = platform_write_ag;
+        dev_ctx.read_reg = platform_read_ag;
+        dev_ctx.mdelay = [](uint32_t ms) { HAL_Delay(ms); };
         dev_ctx.handle = &hi2c1;
 
+        mag_ctx.write_reg = platform_write_mag;
+        mag_ctx.read_reg = platform_read_mag;
+        mag_ctx.mdelay = [](uint32_t ms) { HAL_Delay(ms); };
+        mag_ctx.handle = &hi2c1;
+
         lsm9ds1_id_t id{};
-        (void)lsm9ds1_dev_id_get(nullptr, &dev_ctx, &id);
+        (void)lsm9ds1_dev_id_get(&mag_ctx, &dev_ctx, &id);
         if (id.imu != LSM9DS1_IMU_ID)
         {
-            printf("Error: LSM9DS1 not detected on I2C1\n");
+            printf("Error: LSM9DS1 IMU not detected on I2C1\n");
             return false;
         }
 
-        lsm9ds1_block_data_update_set(nullptr, &dev_ctx, PROPERTY_ENABLE);
+        lsm9ds1_block_data_update_set(&mag_ctx, &dev_ctx, PROPERTY_ENABLE);
         lsm9ds1_xl_full_scale_set(&dev_ctx, LSM9DS1_2g);
         lsm9ds1_imu_data_rate_set(&dev_ctx, LSM9DS1_IMU_119Hz);
+
+        if (id.mag == LSM9DS1_MAG_ID)
+        {
+            lsm9ds1_mag_full_scale_set(&mag_ctx, LSM9DS1_4Ga);
+            lsm9ds1_mag_data_rate_set(&mag_ctx, LSM9DS1_MAG_MP_40Hz);
+            mag_available_ = true;
+        }
+        else
+        {
+            printf("Warning: LSM9DS1 magnetometer not detected (id=0x%02X)\n", id.mag);
+            mag_available_ = false;
+        }
 
         return true;
     }
@@ -207,11 +248,9 @@ namespace stm32f407
         const float raw_ay = lsm9ds1_from_fs2g_to_mg(raw_xl[1]);
         const float raw_az = lsm9ds1_from_fs2g_to_mg(raw_xl[2]);
 
-        // Subtract resting bias for planar XY motion
         float lin_ax = raw_ax - bias_x_mg_;
         float lin_ay = raw_ay - bias_y_mg_;
 
-        // Apply deadzone to reject table micro-vibrations
         if (std::fabs(lin_ax) < accel_deadzone_mg)
         {
             lin_ax = 0.0F;
@@ -221,7 +260,6 @@ namespace stm32f407
             lin_ay = 0.0F;
         }
 
-        // Zero-Velocity Update (ZUPT): snap velocity to 0 when the board stops moving
         if (lin_ax == 0.0F && lin_ay == 0.0F)
         {
             ++still_count_;
@@ -246,10 +284,45 @@ namespace stm32f407
         sample.pos_x = pos_x_;
         sample.pos_y = pos_y_;
 
-        // Tilt angles from full gravity vector
         sample.roll_deg = std::atan2(raw_ay, raw_az) * rad_to_deg;
         const float yz_norm = std::sqrt((raw_ay * raw_ay) + (raw_az * raw_az));
         sample.pitch_deg = std::atan2(-raw_ax, yz_norm) * rad_to_deg;
+
+        // Read magnetometer and compute tilt-compensated compass heading
+        if (mag_available_)
+        {
+            uint8_t mag_ready = 0U;
+            if (lsm9ds1_mag_flag_data_ready_get(&mag_ctx, &mag_ready) == 0 && mag_ready != 0U)
+            {
+                int16_t raw_mag[3]{};
+                if (lsm9ds1_magnetic_raw_get(&mag_ctx, raw_mag) == 0)
+                {
+                    const float mx = lsm9ds1_from_fs4gauss_to_mG(raw_mag[0]);
+                    const float my = lsm9ds1_from_fs4gauss_to_mG(raw_mag[1]);
+                    const float mz = lsm9ds1_from_fs4gauss_to_mG(raw_mag[2]);
+
+                    const float roll_rad = sample.roll_deg * deg_to_rad;
+                    const float pitch_rad = sample.pitch_deg * deg_to_rad;
+
+                    const float cos_r = std::cos(roll_rad);
+                    const float sin_r = std::sin(roll_rad);
+                    const float cos_p = std::cos(pitch_rad);
+                    const float sin_p = std::sin(pitch_rad);
+
+                    // Tilt compensation (Note: LSM9DS1 mag X axis is inverted relative to accel X)
+                    const float mag_x_comp = (-mx * cos_p) + (mz * sin_p);
+                    const float mag_y_comp = (-mx * sin_r * sin_p) + (my * cos_r) - (mz * sin_r * cos_p);
+
+                    float heading = std::atan2(mag_y_comp, mag_x_comp) * rad_to_deg;
+                    if (heading < 0.0F)
+                    {
+                        heading += 360.0F;
+                    }
+                    last_heading_deg_ = heading;
+                }
+            }
+        }
+        sample.heading_deg = last_heading_deg_;
 
         return true;
     }
@@ -261,7 +334,6 @@ namespace stm32f407
 
     void Lsm9ds1::run()
     {
-        // Wait briefly and measure resting offset before tracking XY displacement
         calibrate_bias();
 
         ImuSample sample{};

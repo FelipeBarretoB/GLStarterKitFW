@@ -9,13 +9,14 @@
 namespace stm32f407 {
 
 struct ImuSample {
-    float ax_mg{0.0F};     // Linear X acceleration (bias-corrected) in mg
-    float ay_mg{0.0F};     // Linear Y acceleration (bias-corrected) in mg
-    float az_mg{0.0F};     // Z acceleration in mg
-    float pos_x{0.0F};     // Relative X displacement in XY plane
-    float pos_y{0.0F};     // Relative Y displacement in XY plane
-    float roll_deg{0.0F};  // Left/right tilt angle in degrees
-    float pitch_deg{0.0F}; // Forward/backward tilt angle in degrees
+    float ax_mg{0.0F};       // Linear X acceleration (bias-corrected) in mg
+    float ay_mg{0.0F};       // Linear Y acceleration (bias-corrected) in mg
+    float az_mg{0.0F};       // Z acceleration in mg
+    float pos_x{0.0F};       // Relative X displacement in XY plane
+    float pos_y{0.0F};       // Relative Y displacement in XY plane
+    float roll_deg{0.0F};    // Left/right tilt angle in degrees
+    float pitch_deg{0.0F};   // Forward/backward tilt angle in degrees
+    float heading_deg{0.0F}; // Compass heading (0-360 degrees)
 };
 
 class IImuListener {
@@ -26,8 +27,6 @@ protected:
     ~IImuListener() = default;
 };
 
-// Reads the LSM9DS1 accelerometer on I2C1 (PB6/PB9) from its own FreeRTOS task,
-// estimates planar XY displacement (with ZUPT) and tilt angles, and notifies listeners.
 class Lsm9ds1 final : public IButtonListener {
 public:
     Lsm9ds1() = default;
@@ -56,6 +55,7 @@ private:
     std::array<IImuListener*, max_listeners> listeners_{};
     std::size_t listener_count_ = 0U;
     bool started_ = false;
+    bool mag_available_ = false;
 
     float bias_x_mg_ = 0.0F;
     float bias_y_mg_ = 0.0F;
@@ -63,6 +63,7 @@ private:
     float vel_y_ = 0.0F;
     float pos_x_ = 0.0F;
     float pos_y_ = 0.0F;
+    float last_heading_deg_ = 0.0F;
     std::size_t still_count_ = 0U;
 };
 
